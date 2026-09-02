@@ -1,29 +1,45 @@
 from flask import Flask, request, render_template_string
+from markupsafe import escape
 import sqlite3
 
 app = Flask(__name__)
-from flask import Flask, request, render_template_string
-import sqlite3
 
-app = Flask(__name__)
+DB_PATH = "nutrition_reports.db"
 
-def save_report(name, age, gender, weight, height, bmi, bodyfat, calories):
-    conn = sqlite3.connect("nutrition_reports.db")
-    cursor = conn.cursor()
-
-    cursor.execute("""
-    INSERT INTO reports (
-        name, age, gender, weight, height,
-        bmi, bodyfat, calories
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        name, age, gender, weight, height,
-        bmi, bodyfat, calories
-    ))
-
-    conn.commit()
-    conn.close()
+def save_report(data, plan):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            age INTEGER,
+            gender TEXT,
+            weight REAL,
+            height REAL,
+            goal TEXT,
+            bmi REAL,
+            body_fat REAL,
+            bmr REAL,
+            tdee REAL,
+            calories REAL
+        )
+        """)
+        conn.execute("""
+        INSERT INTO reports (
+            name, age, gender, weight, height,
+            goal, bmi, body_fat, bmr, tdee, calories
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            data["name"], data["age"], data["gender"],
+            data["weight"], data["height"], data["goal"],
+            plan["bmi"], plan["body_fat"], plan["bmr"],
+            plan["tdee"], plan["calories"]
+        ))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # ------------------------------
@@ -294,16 +310,6 @@ def create_plan(data):
         calories = tdee + 300
     else:
         calories = tdee
-    save_report(     
-    data["name"],
-    data["age"],
-    data["gender"],
-    data["weight"],
-    data["height"],
-    bmi,
-    body_fat,
-    calories
-    )
     protein = round(data["weight"] * 1.6)
     water = round(data["weight"] * 0.035, 1)
 
@@ -320,7 +326,7 @@ def create_plan(data):
 
     problems = diagnose_problems(data, bmi, body_fat)
 
-    return {
+    plan = {
         "bmi": bmi,
         "bmi_category": bmi_category(bmi),
         "body_fat": body_fat,
@@ -335,6 +341,71 @@ def create_plan(data):
         "dinner": dinner,
         "problems": problems
     }
+
+    save_report(data, plan)
+
+    return plan
+
+def validate_form(form):
+    errors = []
+
+    name = form.get("name", "").strip()
+    if not name:
+        errors.append("Full name is required.")
+    elif len(name) > 80:
+        errors.append("Full name must be 80 characters or fewer.")
+
+    def number(field, label, minimum, maximum, whole=False):
+        raw = form.get(field, "").strip()
+        try:
+            value = float(raw)
+        except ValueError:
+            errors.append(f"{label} must be a number.")
+            return None
+        if not minimum <= value <= maximum:
+            errors.append(f"{label} must be between {minimum:g} and {maximum:g}.")
+            return None
+        return int(value) if whole else value
+
+    age = number("age", "Age", 10, 100, whole=True)
+    height = number("height", "Height (cm)", 100, 250)
+    weight = number("weight", "Weight (kg)", 25, 400)
+    sleep = number("sleep", "Sleep (hours)", 0, 24)
+    if errors:
+        return None, errors
+
+    return {
+        "name": name,
+        "age": age,
+        "gender": form.get("gender", "Female"),
+        "height": height,
+        "weight": weight,
+        "body_type": form.get("body_type", "Normal"),
+        "fat_distribution": form.get("fat_distribution", "Even"),
+        "muscle_level": form.get("muscle_level", "Low"),
+        "goal": form.get("goal", "Fat Loss"),
+        "activity": form.get("activity", "Very Low"),
+        "gym_not_losing": form.get("gym_not_losing", "No"),
+        "plateau": form.get("plateau", "No"),
+        "athlete": form.get("athlete", "No"),
+        "recovery": form.get("recovery", "Good"),
+        "energy": form.get("energy", "Medium"),
+        "sleep": sleep,
+        "stress": form.get("stress", "Low"),
+        "insulin_signs": form.get("insulin_signs", "No"),
+        "hormonal_signs": form.get("hormonal_signs", "None"),
+        "food_type": form.get("food_type", "Vegetarian"),
+        "hunger": form.get("hunger", "Normal"),
+        "cravings": form.get("cravings", "Low"),
+        "emotional_eating": form.get("emotional_eating", "No"),
+        "binge_eating": form.get("binge_eating", "No"),
+        "food_addiction": form.get("food_addiction", "Low"),
+        "medical": form.get("medical", "None"),
+        "digestion": form.get("digestion", "Normal"),
+        "hair_fall": form.get("hair_fall", "No"),
+        "skin_issues": form.get("skin_issues", "No"),
+    }, errors
+
 
 CSS = """
 <style>
@@ -439,6 +510,18 @@ button, .btn {
     margin-top: 15px;
     box-shadow: 0 5px 15px rgba(0,0,0,0.08);
 }
+.error-box {
+    background: #fdecea;
+    border: 1px solid #e57373;
+    border-radius: 12px;
+    padding: 16px 20px;
+    margin-bottom: 20px;
+    color: #8b0000;
+}
+.error-box ul {
+    margin: 8px 0 0;
+    padding-left: 20px;
+}
 @media (max-width: 750px) {
     .form-grid, .stats {
         grid-template-columns: 1fr;
@@ -452,10 +535,28 @@ button, .btn {
 
 @app.route("/")
 def form_page():
+    return render_form()
+
+
+def render_form(values=None, error=None):
+    values = values or {}
+
+    def field_value(key):
+        return escape(str(values.get(key, "")))
+
+    error_html = ""
+    if error:
+        items = "".join(f"<li>{escape(msg)}</li>" for msg in error)
+        error_html = (
+            '<div class="error-box"><b>Please fix the following:</b>'
+            f"<ul>{items}</ul></div>"
+        )
+
     return render_template_string(f"""
-    <html>
+    <html lang="en">
     <head>
         <title>Pro Nutritionist Solution Agent</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
         {CSS}
     </head>
     <body>
@@ -466,16 +567,16 @@ def form_page():
             </div>
 
             <div class="box">
+                {error_html}
                 <form method="POST" action="/result">
 
                     <div class="section-title">1. Body Information</div>
                     <div class="form-grid">
-                        <div class="field"><label>Full Name</label><input name="name" required></div>
-                        <div class="field"><label>Age</label><input type="number" name="age" required></div>
+                        <div class="field"><label>Full Name</label><input name="name" maxlength="80" value="{field_value('name')}" required></div>
+                        <div class="field"><label>Age</label><input type="number" min="10" max="100" name="age" value="{field_value('age')}" required></div>
                         <div class="field"><label>Gender</label><select name="gender"><option>Female</option><option>Male</option></select></div>
-                        <div class="field"><label>Height in CM</label><input type="number" step="0.1" name="height" required></div>
-                        <div class="field"><label>Current Weight in KG</label><input type="number" step="0.1" name="weight" required></div>
-                        <div class="field"><label>Target Weight in KG</label><input type="number" step="0.1" name="target_weight" required></div>
+                        <div class="field"><label>Height in CM</label><input type="number" step="0.1" min="100" max="250" name="height" value="{field_value('height')}" required></div>
+                        <div class="field"><label>Current Weight in KG</label><input type="number" step="0.1" min="25" max="400" name="weight" value="{field_value('weight')}" required></div>
                     </div>
 
                     <div class="section-title">2. Body Problem Identification</div>
@@ -498,7 +599,7 @@ def form_page():
 
                     <div class="section-title">4. Hormones, Sleep & Stress</div>
                     <div class="form-grid">
-                        <div class="field"><label>Sleep Hours</label><input type="number" step="0.5" name="sleep" required></div>
+                        <div class="field"><label>Sleep Hours</label><input type="number" step="0.5" min="0" max="24" name="sleep" value="{field_value('sleep')}" required></div>
                         <div class="field"><label>Stress Level</label><select name="stress"><option>Low</option><option>Medium</option><option>High</option></select></div>
                         <div class="field"><label>Insulin Resistance Signs?</label><select name="insulin_signs"><option>No</option><option>Yes</option></select></div>
                         <div class="field"><label>Hormonal Signs</label><select name="hormonal_signs"><option>None</option><option>Low Testosterone Signs</option><option>Thyroid-like Symptoms</option><option>PCOS-like Symptoms</option></select></div>
@@ -532,38 +633,9 @@ def form_page():
 
 @app.route("/result", methods=["POST"])
 def result_page():
-    data = {
-        "name": request.form["name"],
-        "age": int(request.form["age"]),
-        "gender": request.form["gender"],
-        "height": float(request.form["height"]),
-        "weight": float(request.form["weight"]),
-        "target_weight": float(request.form["target_weight"]),
-        "body_type": request.form["body_type"],
-        "fat_distribution": request.form["fat_distribution"],
-        "muscle_level": request.form["muscle_level"],
-        "goal": request.form["goal"],
-        "activity": request.form["activity"],
-        "gym_not_losing": request.form["gym_not_losing"],
-        "plateau": request.form["plateau"],
-        "athlete": request.form["athlete"],
-        "recovery": request.form["recovery"],
-        "energy": request.form["energy"],
-        "sleep": request.form["sleep"],
-        "stress": request.form["stress"],
-        "insulin_signs": request.form["insulin_signs"],
-        "hormonal_signs": request.form["hormonal_signs"],
-        "food_type": request.form["food_type"],
-        "hunger": request.form["hunger"],
-        "cravings": request.form["cravings"],
-        "emotional_eating": request.form["emotional_eating"],
-        "binge_eating": request.form["binge_eating"],
-        "food_addiction": request.form["food_addiction"],
-        "medical": request.form["medical"],
-        "digestion": request.form["digestion"],
-        "hair_fall": request.form["hair_fall"],
-        "skin_issues": request.form["skin_issues"]
-    }
+    data, errors = validate_form(request.form)
+    if errors:
+        return render_form(request.form, errors), 400
 
     plan = create_plan(data)
 
@@ -579,16 +651,17 @@ def result_page():
         """
 
     return render_template_string(f"""
-    <html>
+    <html lang="en">
     <head>
         <title>Nutritionist Solution Report</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
         {CSS}
     </head>
     <body>
         <div class="container">
             <div class="hero">
                 <h1>📊 Complete Nutritionist Solution Report</h1>
-                <p>Personal report for {data["name"]}</p>
+                <p>Personal report for {escape(data["name"])}</p>
             </div>
 
             <div class="box">
